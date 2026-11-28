@@ -145,12 +145,18 @@ def test_the_cad_agent_reads_quantities_from_the_kdb(repo):
         tool(ctx, "links/link-9.md")
 
 
-def test_commands_still_to_write_say_so(tmp_path, gears, capsys, monkeypatch):
+def test_ingest_writes_pages_and_reports(tmp_path, gears, capsys, monkeypatch):
     (tmp_path / "kdb.toml").write_text('base_url = "http://localhost:1/v1"\nmodel = "m"\n')
+    found = ingest.Found(from_cells=[ingest.FromCell(**ratio())])
     monkeypatch.setattr(ingest, "extraction_agent", lambda *a, **k: type("A", (), {
-        "run_sync": lambda self, prompt, deps: type("R", (), {"output": ingest.Found()})()})())
-    assert cli.main(["--config", str(tmp_path / "kdb.toml"), "--kdb", str(tmp_path / "kdb"), "ingest", str(gears)]) == 2
-    assert "not written yet" in capsys.readouterr().err
+        "run_sync": lambda self, prompt, deps: type("R", (), {"output": found})()})())
+    kdb = tmp_path / "kdb"
+    doc = kdb / "documents" / gears.name
+    doc.parent.mkdir(parents=True)
+    doc.write_bytes(gears.read_bytes())
+    assert cli.main(["--config", str(tmp_path / "kdb.toml"), "--kdb", str(kdb), "ingest", str(doc)]) == 0
+    assert (kdb / "gearboxes" / "j1.md").is_file()
+    assert "gearboxes/j1.md" in capsys.readouterr().out
 
 
 def test_the_cad_agent_carries_the_workflow_and_the_servers_advice():
@@ -190,3 +196,41 @@ def test_the_same_freecad_call_made_too_often_in_a_row_is_refused():
         anyio.run(call, rect)
     anyio.run(call, dict(rect, height=60))  # a changed call goes through
     assert len(made) == 4
+
+
+def _http(status, body):
+    from pydantic_ai.exceptions import ModelHTTPError
+    return ModelHTTPError(status_code=status, model_name="m", body=body)
+
+
+def test_a_busy_model_is_retried_and_a_used_up_day_stops(gears):
+    chunk, prompt = next(iter(sheet_chunks(gears)))
+    calls, waits = [0], []
+
+    class Busy:
+        def run_sync(self, prompt, deps):
+            calls[0] += 1
+            if calls[0] < 3:
+                raise _http(429, {"message": "temporarily rate-limited upstream"})
+            return type("R", (), {"output": ingest.Found()})()
+
+    assert ingest.run_with_retry(Busy(), prompt, chunk, sleep=waits.append) == ingest.Found()
+    assert waits == [15, 30]
+
+    class Done:
+        def run_sync(self, prompt, deps):
+            raise _http(429, {"message": "Rate limit exceeded: free-models-per-day"})
+
+    with pytest.raises(ingest.DailyLimit):
+        ingest.run_with_retry(Done(), prompt, chunk, sleep=waits.append)
+
+
+def test_only_the_chosen_pages_are_read(tmp_path):
+    from kdb_tools.testing import make_pdf
+    pdf = tmp_path / "m.pdf"
+    make_pdf(pdf, [[(72, 700, f"page {n}")] for n in range(1, 11)])
+    assert ingest.parse_pages("6, 2-4,9") == [2, 3, 4, 6, 9]
+    runs = [c.pages for c, _ in ingest.chunks(pdf, pages=[2, 3, 4, 5, 9, 40])]
+    assert runs == [[2, 3, 4], [5], [9]]
+    _, prompt = next(iter(ingest.chunks(pdf, pages=[9])))
+    assert "=== page 9 ===" in prompt and "page 9" in prompt

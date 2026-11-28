@@ -27,13 +27,15 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("ingest", help="add the numbers in one document to the kDB")
     i.add_argument("document", type=Path)
+    i.add_argument("--pages", type=ingest.parse_pages, default=None,
+                   help="read only these PDF pages, such as 6,46-48,72")
     c = sub.add_parser("cad", help="model one link in FreeCAD from its kDB page")
     c.add_argument("link", help="the Link page, such as links/link-2.md")
     args = p.parse_args(argv)
     try:
         cfg = config.load(args.config)
         if args.cmd == "ingest":
-            found = ingest.ingest(args.kdb, args.document, cfg)
+            found = ingest.ingest(args.kdb, args.document, cfg, pages=args.pages)
             print(f"{len(found.from_text)} quantities from text, {len(found.from_cells)} from cells")
         else:
             tools = freecad.toolset(freecad_command(args.config), cwd=str(args.repo))
