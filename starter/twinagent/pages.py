@@ -26,6 +26,8 @@ from kdb_tools.ground import ground
 from kdb_tools.locate import find_quote
 from kdb_tools.report import Report
 from kdb_tools.validate import validate
+from twin_tools.profile import REQUIRED
+from twin_tools.units import kind as unit_kind
 
 # page type -> the folder its pages live in
 FOLDERS = {"Joint": "joints", "Link": "links", "Motor": "motors", "Gearbox": "gearboxes",
@@ -33,7 +35,7 @@ FOLDERS = {"Joint": "joints", "Link": "links", "Motor": "motors", "Gearbox": "ge
 # per-joint parts share the joint's stem, so motors/j2.md and gearboxes/j2.md go with joints/j2.md
 PER_JOINT = {"Joint", "Motor", "Gearbox"}
 # frontmatter keys in the order they are written
-ORDER = ("type", "title", "aliases", "parent", "child", "material", "quantities", "sources", "contested_by", "generated")
+ORDER = ("type", "title", "aliases", "parent", "child", "material", "material_source", "quantities", "sources", "contested_by", "generated")
 
 
 @dataclass
@@ -100,12 +102,18 @@ def render(fm: dict) -> str:
     head = yaml.safe_dump(ordered, sort_keys=False, allow_unicode=True, width=1000)
     sources = {s["id"]: s for s in fm.get("sources", [])}
     lines = [f"# {fm.get('title', '')}", ""]
+    if fm.get("material"):
+        cite = f"[^{fm['material_source']}]" if fm.get("material_source") else ""
+        name = Path(str(fm["material"])).stem.replace("-", " ").title()
+        lines.append(f"- material: [{name}]({fm['material']}){cite}")
     for name, q in (fm.get("quantities") or {}).items():
         if "source" in q:
             lines.append(f"- {name}: {q['value']} {q['unit']}[^{q['source']}]")
         elif "formula" in q:
             lines.append(f"- {name}: {q['value']} {q['unit']}, computed as `{q['formula']}`")
     cited = [q["source"] for q in (fm.get("quantities") or {}).values() if "source" in q]
+    if fm.get("material_source"):
+        cited.insert(0, fm["material_source"])
     if cited:
         lines.append("")
     for sid in dict.fromkeys(cited):
@@ -113,6 +121,8 @@ def render(fm: dict) -> str:
         if "cell" in s:
             where = f"{s['sheet']}!{s['cell']}" if s.get("sheet") else s["cell"]
             lines.append(f"[^{sid}]: {s['resource']}, cell {where}")
+        elif "row_label" in s:
+            lines.append(f"[^{sid}]: {s['resource']}, page {s.get('page')}, {s.get('table_title')}: {s.get('row_label')}")
         else:
             lines.append(f"[^{sid}]: {s.get('resource')}, page {s.get('page')}")
     return f"---\n{head}---\n\n" + "\n".join(lines) + "\n"
@@ -141,7 +151,8 @@ def new_id(taken: set[str], base: str) -> str:
 
 
 def same_source(a: dict, b: dict) -> bool:
-    keys = ("resource", "sheet", "cell") if "cell" in b else ("resource", "page", "quote")
+    keys = (("resource", "sheet", "cell") if "cell" in b else ("resource", "page", "row_label", "value") if "row_label" in b
+            else ("resource", "page", "quote"))
     return all(a.get(k) == b.get(k) for k in keys)
 
 
@@ -187,10 +198,16 @@ def write_pages(root: Path, document: Path, found, actor: str = "twinagent inges
     out = Written()
 
     # Group the findings by the page they belong on.
-    items = [(f, "text") for f in found.from_text] + [(f, "cell") for f in found.from_cells]
+    items = ([(f, "text") for f in found.from_text] + [(f, "cell") for f in found.from_cells]
+             + [(f, "table") for f in getattr(found, "from_tables", [])]
+             + [(f, "made") for f in getattr(found, "made_of", [])])
     by_page: dict[str, list] = {}
     for f, kind in items:
         folder = FOLDERS.get(f.page_type)
+        want = REQUIRED.get(f.page_type, {}).get(getattr(f, "name", None))
+        if kind != "made" and want is not None and unit_kind(f.unit) != want:
+            out.skipped.append(f"{f.entity} {f.name} = {f.number} {f.unit}: {f.name} must be a {want}")
+            continue
         if folder is None:
             out.skipped.append(f"{f.entity} {f.name}: no folder for page type {f.page_type}")
             continue
@@ -214,16 +231,28 @@ def write_pages(root: Path, document: Path, found, actor: str = "twinagent inges
             taken = {s["id"] for s in sources}
 
             for f, kind in group:
-                if kind == "cell":
+                if kind == "made" or kind == "text":
+                    boxes = find_quote(pdf.pages[f.page - 1], f.quote) if pdf and 1 <= f.page <= len(pdf.pages) else []
+                    if not boxes:
+                        out.skipped.append(f"{rel} {getattr(f, 'name', 'material')}: quote not found on page {f.page}: {f.quote!r}")
+                        continue
+                if kind == "table":
+                    from .tables import locate_with_label, position
+                    box, why, label = (locate_with_label(pdf.pages[f.page - 1], f.row, f.value) if pdf and 1 <= f.page <= len(pdf.pages)
+                                       else (None, "no such page", None))
+                    if box is None:
+                        out.skipped.append(f"{rel} {f.name}: {why}")
+                        continue
+                    row, column = position(pdf.pages[f.page - 1], box, label)
+                    source = {"resource": resource, "page": f.page, "table": 1, "row": row, "column": column,
+                              "value": f.value, "bbox": box, "table_title": f.table, "row_label": f.row}
+                    base = f"{doc}-p{f.page}-t"
+                elif kind == "cell":
                     source = {"resource": resource, "cell": f.cell, "value": f.value}
                     if f.sheet:
                         source["sheet"] = f.sheet
                     base = slug(f"{doc}-{f.sheet or ''}-{f.cell}")
                 else:
-                    boxes = find_quote(pdf.pages[f.page - 1], f.quote) if 1 <= f.page <= len(pdf.pages) else []
-                    if not boxes:
-                        out.skipped.append(f"{rel} {f.name}: quote not found on page {f.page}: {f.quote!r}")
-                        continue
                     source = {"resource": resource, "page": f.page, "quote": f.quote, "bbox": boxes[0]}
                     base = f"{doc}-p{f.page}"
 
@@ -233,8 +262,19 @@ def write_pages(root: Path, document: Path, found, actor: str = "twinagent inges
                 else:
                     sid = new_id(taken, base)
                     sources.append({"id": sid, **source})
-                    if kind == "text":
+                    if kind == "table":
+                        marks.append((f.page, f.value, sid, source["bbox"]))
+                    elif kind != "cell":
                         marks.append((f.page, f.quote, sid, source["bbox"]))
+
+                if kind == "made":
+                    ref = f"/materials/{slug(f.material)}.md"
+                    if not fm.get("material"):
+                        fm["material"], fm["material_source"] = ref, sid
+                        out.added += 1
+                    elif fm["material"] != ref:
+                        out.kept.append(f"{rel} material: kept {fm['material']}, {resource} gives {ref} ({sid})")
+                    continue
 
                 q = {"value": f.number, "unit": f.unit, "source": sid}
                 have = quantities.get(f.name)
@@ -246,7 +286,7 @@ def write_pages(root: Path, document: Path, found, actor: str = "twinagent inges
                                     f"{resource} gives {f.number} {f.unit} ({sid})")
 
             # drop sources nothing cites, such as one added for a clash that was not kept
-            cited = {q.get("source") for q in quantities.values()}
+            cited = {q.get("source") for q in quantities.values()} | {fm.get("material_source")}
             fm["sources"] = [s for s in sources if s["id"] in cited]
             if old is not None and content(fm) == old:
                 continue  # unchanged: leave the file and its generated stamp alone
@@ -275,3 +315,22 @@ def write_pages(root: Path, document: Path, found, actor: str = "twinagent inges
         out.validate = validate(root, pages=out.pages)
         out.ground = ground(root, pages=out.pages)
     return out
+
+
+def drop(root: Path, page: str, name: str, why: str, actor: str = "twinagent drop",
+         now: dt.datetime | None = None) -> bool:
+    """Remove a wrong quantity from a page, and its source if nothing else cites it; logged with the reason. A later
+    ingest can then add the right value."""
+    root = Path(root)
+    now = now or dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    path = root / page
+    fm, _ = read(path)
+    q = (fm.get("quantities") or {}).pop(name, None)
+    if q is None:
+        return False
+    cited = {x.get("source") for x in fm["quantities"].values()} | {fm.get("material_source")}
+    fm["sources"] = [s for s in fm.get("sources", []) if s["id"] in cited]
+    fm["generated"] = {"by": actor, "at": now.isoformat()}
+    path.write_text(render(fm), encoding="utf-8")
+    write_log(root, f"- Dropped `{page}` {name} = {q.get('value')} {q.get('unit')}: {why}", now.date().isoformat())
+    return True

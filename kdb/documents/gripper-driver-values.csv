@@ -1,0 +1,3 @@
+part,quantity,value,unit,repository,file,commit,line
+Gripper,jaw_stroke,14,mm,https://github.com/ycheng517/ar4_ros_driver,annin_ar4_description/urdf/ar_gripper_macro.xacro,4b88db1c924515f7ce343105d46a637ecf2d7659,80
+Gripper,servo_open_angle,35,deg,https://github.com/ycheng517/ar4_ros_driver,annin_ar4_driver/config/gripper_driver.yaml,4b88db1c924515f7ce343105d46a637ecf2d7659,6

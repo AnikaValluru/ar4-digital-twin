@@ -41,7 +41,7 @@ from twin_tools.kdb import si
 
 REPO = Path(__file__).resolve().parent.parent
 CAD = REPO / "cad"
-GRIPPER_PAGE = "grippers/servo.md"
+GRIPPER_PAGE = "grippers/gripper.md"
 MM = 1e-3  # FreeCAD exports STL in millimetres
 
 # Stand-in shapes for links without a mesh yet. These sizes are not kDB values, and they go away

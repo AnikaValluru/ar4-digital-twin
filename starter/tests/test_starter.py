@@ -149,6 +149,7 @@ def test_ingest_writes_pages_and_reports(tmp_path, gears, capsys, monkeypatch):
     (tmp_path / "kdb.toml").write_text('base_url = "http://localhost:1/v1"\nmodel = "m"\n')
     found = ingest.Found(from_cells=[ingest.FromCell(**ratio())])
     monkeypatch.setattr(ingest, "extraction_agent", lambda *a, **k: type("A", (), {
+        "output_validator": lambda self, f: f,
         "run_sync": lambda self, prompt, deps: type("R", (), {"output": found})()})())
     kdb = tmp_path / "kdb"
     doc = kdb / "documents" / gears.name
@@ -234,3 +235,12 @@ def test_only_the_chosen_pages_are_read(tmp_path):
     assert runs == [[2, 3, 4], [5], [9]]
     _, prompt = next(iter(ingest.chunks(pdf, pages=[9])))
     assert "=== page 9 ===" in prompt and "page 9" in prompt
+
+
+def test_a_quantity_whose_unit_does_not_fit_its_name_is_sent_back(gears):
+    wrong = ratio(entity="J1", page_type="Joint", name="upper_limit", unit="mm")
+    model, seen = scripted({"from_cells": [wrong]}, {"from_cells": [ratio()]})
+    chunk, prompt = next(iter(sheet_chunks(gears)))
+    out = ingest.make_agent(model).run_sync(prompt, deps=chunk).output
+    assert [c.name for c in out.from_cells] == ["ratio"]
+    assert any("must be a angle" in str(s) for s in seen)

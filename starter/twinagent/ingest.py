@@ -22,9 +22,10 @@ from kdb_tools.agent import CellValue, Chunk, Quote, extraction_agent, pdf_chunk
 from kdb_tools.config import Config, model_from, settings_from
 from kdb_tools.sheet import SUFFIXES as SHEETS
 from pydantic import BaseModel, Field
-from pydantic_ai import Agent
-from pydantic_ai.exceptions import ModelHTTPError
-from twin_tools.units import UNITS
+from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior, UsageLimitExceeded
+from twin_tools.profile import REQUIRED
+from twin_tools.units import UNITS, kind
 
 from .pages import Written, write_pages
 
@@ -47,9 +48,26 @@ class FromCell(CellValue, Stated):
     pass
 
 
+class FromTable(Stated):
+    """A number from a table in a PDF, such as a datasheet's spec table."""
+    page: int = Field(description="the PDF page, counted from 1")
+    table: str = Field(description="the table's title or heading as printed, such as SPECIFICATION")
+    row: str = Field(description="the row's label copied exactly as printed, such as HOLDING TORQUE w/o GEARBOX (Nm)")
+    column: str = Field(description="the column's heading as printed, or value if the table has one value column")
+    value: str = Field(description="the cell exactly as printed, such as 0.39")
+
+
+class MadeOf(Quote):
+    entity: str = Field(description="the part, named as in the instructions, such as Link 2, base or Gripper")
+    page_type: Literal["Link", "Gripper"]
+    material: str = Field(description="the material, named as in the instructions, such as Aluminum or PETG")
+
+
 class Found(BaseModel):
     from_text: list[FromText] = Field(default_factory=list)
     from_cells: list[FromCell] = Field(default_factory=list)
+    from_tables: list[FromTable] = Field(default_factory=list, description="numbers from tables in a PDF")
+    made_of: list[MadeOf] = Field(default_factory=list, description="what a part is made of, with the sentence that says so")
 
 
 INSTRUCTIONS = """\
@@ -58,34 +76,131 @@ simulation of the arm needs. Return nothing you are unsure of: a wrong number is
 
 Name each part the same way every time:
 - the six joints J1 to J6 (page_type Joint); a motor or gearbox by the joint it drives, as J1 to J6
-  (page_type Motor or Gearbox)
+  (page_type Motor or Gearbox). A datasheet whose file name names a joint, such as motor-j2.pdf, is the
+  datasheet of that joint's motor and gearbox.
 - the links: base for the fixed base, then Link 1 to Link 6 (page_type Link), where link n is the part
   joint n turns
-- a material by its name, such as Aluminum 6061 or PETG (page_type Material); the servo gripper as Gripper
+- the materials Aluminum and PETG (page_type Material). The arm's aluminum is Aluminum, and an aluminum
+  6061 datasheet gives its density. The servo gripper is Gripper; its servo is Gripper servo (page_type Motor).
 
 Use these quantity names where they fit:
 - Joint: lower_limit, upper_limit (angles), velocity_limit (angular speed), effort_limit (torque), and its
   row of the standard DH table: dh_theta_offset, dh_alpha (angles), dh_d, dh_a (lengths)
-- Gearbox: ratio (unit "1"); Motor: rated_torque, holding_torque, max_speed, step_angle
+- Gearbox: ratio and pulley_ratio (unit "1"), total_reduction (unit "1"), max_permissible_torque (torque at
+  the gearbox output)
+- Motor: holding_torque (without the gearbox), step_angle; Gripper servo: stall_torque, and its speed as
+  seconds per 60 degrees, seconds_per_60deg (unit s)
 - Material: density; Link: mass, and dimensions such as length, width, height, bore_diameter
-- Gripper: jaw_stroke, jaw_force, jaw_speed
-Anything else: a short snake_case name.
+- Gripper: jaw_stroke (the travel of one jaw, a length), servo_open_angle (the servo's angle when open)
+Anything else: a short snake_case name. A quantity whose name is listed must have a unit of its kind: a
+servo's travel in degrees is servo_open_angle, never jaw_stroke.
 
 A joint whose range is given as one number, such as +/-170 degrees, gives two quantities: lower_limit -170 and
 upper_limit 170, both citing the same sentence. A spreadsheet label such as "J1 * ( -170 / 170 )" gives
-the joint's lower_limit -170 and upper_limit 170 in deg, both citing that cell. Give each number in the unit
-the document uses: angles in a DH table written as radians (1.5707963... is pi/2) have unit rad, and its d and
-a are in mm. A spreadsheet's "motor gear box ratio" for a joint is that joint's Gearbox ratio, and its
-"pulley ratio" a Gearbox quantity pulley_ratio.
+the joint's lower_limit -170 and upper_limit 170 in deg, both citing that cell. A DH table has one row for
+each of J1 to J6: return all four values of every row. Give each number in the unit the document uses:
+angles in a DH table written as radians (1.5707963... is pi/2) have unit rad, and its d and a are in mm. A
+spreadsheet's "motor gear box ratio" for a joint is that joint's Gearbox ratio, and its "pulley ratio" a
+Gearbox quantity pulley_ratio.
 
-Cite each number: from a PDF, one sentence copied word for word from the page, and its page number; from a
-spreadsheet, the cell that holds the number and the value exactly as the cell shows it. Use find_quote and
-find_cell to check your evidence before you answer."""  # yours to improve
+When the document says what a part is made of, return it in made_of with that sentence: the arm's main
+structure in aluminum is the base and Link 1 to Link 6, seven entries each made of Aluminum; gripper parts printed in
+PETG make the Gripper of PETG.
+
+Cite each number: from a PDF sentence, that sentence copied word for word, and its page number (from_text);
+from a table in a PDF, such as a datasheet's spec table, the page, the table's title, the row's label copied
+exactly as printed, the column, and the cell's value as printed (from_tables), never a whole row as a quote;
+from a spreadsheet, the cell that holds the number and the value exactly as the cell shows it. A density in
+kg/dm^3 is the same number in g/cm^3. Every answer is checked
+automatically, and anything that does not match the document is sent back to you, so do not call find_quote,
+find_value or find_cell for every number: use them only when you are unsure where a number is."""  # yours to improve
+
+
+# The kind of unit each named quantity must have: the ar4 profile's, and the names these instructions add.
+KINDS = {t: dict(q) for t, q in REQUIRED.items()}
+KINDS.setdefault("Gearbox", {}).update(pulley_ratio="ratio", total_reduction="ratio", max_permissible_torque="torque")
+KINDS.setdefault("Motor", {}).update(holding_torque="torque", stall_torque="torque", seconds_per_60deg="time",
+                                     step_angle="angle")
+KINDS["Gripper"].update(servo_open_angle="angle")
+
+
+def wrong_units(found: Found) -> list[str]:
+    """Quantities the ar4 profile requires whose unit is of the wrong kind, such as a jaw_stroke in degrees."""
+    out = []
+    for q in [*found.from_text, *found.from_cells, *found.from_tables]:
+        want = KINDS.get(q.page_type, {}).get(q.name)
+        if want is not None and kind(q.unit) != want:
+            out.append(f"{q.entity} {q.name} = {q.number} {q.unit}: {q.name} must be a {want}, but {q.unit} is "
+                       f"a {kind(q.unit)}. Use another name for it, or drop it")
+    return out
+
+
+def table_problems(chunk: Chunk, found: Found) -> list[str]:
+    """Table values that are not next to their row label on the page they cite, or do not say their number."""
+    if not found.from_tables:
+        return []
+    if chunk.document.suffix.lower() != ".pdf":
+        return ["from_tables is for tables in a PDF; cite a spreadsheet's cells in from_cells"]
+    from .tables import locate, number_in
+    out = []
+    with pdfplumber.open(chunk.document) as pdf:
+        for t in found.from_tables:
+            if chunk.pages and t.page not in chunk.pages:
+                out.append(f"{t.name}: page {t.page} is not in this part of the document (pages {chunk.pages})")
+                continue
+            if not 1 <= t.page <= len(pdf.pages):
+                out.append(f"{t.name}: there is no page {t.page}")
+                continue
+            if not number_in(t.value, t.number):
+                out.append(f"{t.name}: the value {t.value!r} does not say {t.number}")
+                continue
+            box, why = locate(pdf.pages[t.page - 1], t.row, t.value)
+            if box is None:
+                out.append(f"{t.name}: {why}")
+    return out
 
 
 def make_agent(model, root: Path | None = None, settings: dict | None = None) -> Agent[Chunk, Found]:
     """The chunk agent. Given the kDB root, it can also call find_quote, find_value, find_cell and check_pages."""
-    return extraction_agent(model, Found, INSTRUCTIONS, root=root, settings=settings)
+    agent = extraction_agent(model, Found, INSTRUCTIONS, root=root, settings=settings)
+
+    @agent.output_validator
+    def units_fit_their_names(ctx: RunContext[Chunk], out: Found) -> Found:
+        problems = wrong_units(out) + table_problems(ctx.deps, out)
+        if problems:
+            raise ModelRetry("These quantities have a unit of the wrong kind. Fix them and return everything again:\n"
+                             + "\n".join(problems))
+        return out
+
+    return agent
+
+
+def gaps(found: Found, root: Path) -> list[str]:
+    """Quantities this chunk gave for some parts of a type but not for others, which their pages lack too: a DH
+    table read for J1 to J3 only, say. The other parts are those the chunk named and, when it named several of a
+    type, those of that type already in the kDB; a document about one part, such as one motor's datasheet, is
+    never asked about another. Quantities the chunk gave for no part are not asked for, since most documents hold only some of a
+    part's numbers."""
+    from .pages import FOLDERS, read, stem
+    have: dict[str, dict[str, set[str]]] = {}  # page type -> part -> names returned
+    for q in [*found.from_text, *found.from_cells, *found.from_tables]:
+        have.setdefault(q.page_type, {}).setdefault(stem(q.entity, q.page_type), set()).add(q.name)
+    out = []
+    for page_type, parts in sorted(have.items()):
+        returned = set().union(*parts.values())
+        folder = root / FOLDERS[page_type]
+        known = set()
+        if len(parts) >= 2:  # a table of several parts, such as a DH table: ask about the other parts too
+            known = {p.stem for p in folder.glob("*.md")} if folder.is_dir() else set()
+            if page_type in ("Joint", "Motor", "Gearbox"):
+                known = {k for k in known if k[:1] == "j" and k[1:].isdigit()}
+        for part in sorted(set(parts) | known):
+            on_page = set(read(folder / f"{part}.md")[0].get("quantities") or {})
+            missing = sorted(returned - parts.get(part, set()) - on_page)
+            if missing:
+                out.append(f"{part.upper() if page_type in ('Joint', 'Motor', 'Gearbox') else part} ({page_type}): "
+                           f"{', '.join(missing)}")
+    return out
 
 
 def parse_pages(text: str) -> list[int]:
@@ -143,20 +258,79 @@ def run_with_retry(agent, prompt: str, chunk: Chunk, sleep=time.sleep):
             sleep(wait)
 
 
-def ingest(root: Path, document: Path, cfg: Config, pages: list[int] | None = None) -> Found:
+class RotatedPdf(ValueError):
+    """A PDF with rotated pages: its highlights would land a quarter turn away from what okf-ground checks."""
+
+
+def rotated_pages(document: Path) -> list[int]:
+    if document.suffix.lower() != ".pdf":
+        return []
+    with pdfplumber.open(document) as pdf:
+        return [p.page_number for p in pdf.pages if (p.rotation or 0) % 360]
+
+
+def unrotate(document: Path) -> int:
+    """Rewrite a PDF so that every page has rotation 0 and looks the same: the rotation is moved into the page's
+    content. Returns how many pages changed."""
+    from pypdf import PdfReader, PdfWriter
+    writer = PdfWriter(clone_from=PdfReader(document))
+    changed = 0
+    for page in writer.pages:
+        if (page.rotation or 0) % 360:
+            page.transfer_rotation_to_content()
+            changed += 1
+    if changed:
+        tmp = document.with_suffix(".unrotated.pdf")
+        with open(tmp, "wb") as fh:
+            writer.write(fh)
+        tmp.replace(document)
+    return changed
+
+
+def ingest(root: Path, document: Path, cfg: Config, pages: list[int] | None = None, ask: str | None = None,
+           sheet: str | None = None) -> Found:
+    turned = rotated_pages(document)
+    if turned:
+        raise RotatedPdf(f"{document.name} has rotated pages ({', '.join(map(str, turned[:5]))}): highlights would "
+                         f"not line up. Run: uv run twin unrotate {document} , then ingest it again")
     agent = make_agent(model_from(cfg), root, settings_from(cfg))
     found = Found()
     for n, (chunk, prompt) in enumerate(chunks(document, pages=pages), 1):
+        if sheet and chunk.sheet != sheet:
+            continue
         guard.check(prompt, cfg.context)
         where = f"sheet {chunk.sheet}" if chunk.sheet else f"pages {chunk.pages[0]}-{chunk.pages[-1]}" if chunk.pages else ""
         print(f"chunk {n} {where}", flush=True)
+        prompt = f"Document: {document.name}\n\n{prompt}"
+        if ask:
+            prompt += f"\n\nIn this run: {ask}"
         try:
             out = run_with_retry(agent, prompt, chunk)
+            missed = gaps(out, root)
+            if missed:  # one more pass for what a long table or page often loses
+                print(f"  asking again for: {'; '.join(missed)}", flush=True)
+                again = run_with_retry(agent, prompt + "\n\nYou returned some numbers for these parts but not these "
+                                       "quantities. Return only those that this part of the document states, with "
+                                       "their evidence; return nothing for any it does not state:\n- "
+                                       + "\n- ".join(missed), chunk)
+                seen = {(q.entity, q.name) for q in [*out.from_text, *out.from_cells, *out.from_tables]}
+                out.from_text += [q for q in again.from_text if (q.entity, q.name) not in seen]
+                out.from_cells += [q for q in again.from_cells if (q.entity, q.name) not in seen]
+                out.from_tables += [q for q in again.from_tables if (q.entity, q.name) not in seen]
+                out.made_of += again.made_of
         except DailyLimit as e:
             print(f"stopped: {e}. Writing what was found so far.", flush=True)
             break
+        except UnexpectedModelBehavior as e:  # it could not give evidence the checks accept: skip, keep the rest
+            print(f"  skipped chunk {n}: the model's evidence kept failing the checks ({e})", flush=True)
+            continue
+        except UsageLimitExceeded as e:  # it looped on tool calls: skip, keep the rest
+            print(f"  skipped chunk {n}: the model used too many requests on it ({e})", flush=True)
+            continue
+        found.from_tables += out.from_tables
         found.from_text += out.from_text
         found.from_cells += out.from_cells
+        found.made_of += out.made_of
     written = write_pages(root, document, found, actor=f"twinagent ingest ({cfg.model})")
     report(written)
     return found

@@ -1,4 +1,4 @@
-"""The twin command: ingest and cad."""
+"""The twin command: ingest, derive and cad."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 
 from kdb_tools import config, guard
 
-from . import cad, freecad, ingest
+from . import cad, derive, freecad, ingest
 
 DEFAULT_FREECAD = ["docker/run.sh", "twin-blwfish"]
 
@@ -29,13 +29,43 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("document", type=Path)
     i.add_argument("--pages", type=ingest.parse_pages, default=None,
                    help="read only these PDF pages, such as 6,46-48,72")
+    i.add_argument("--sheet", default=None, help="read only this sheet of a spreadsheet, such as Sheet1")
+    i.add_argument("--ask", default=None, help="an extra instruction for this run, such as which rows to read")
+    dr = sub.add_parser("drop", help="remove a wrong quantity from a page, so a later ingest can add the right one")
+    dr.add_argument("page", help="the page, such as gearboxes/j5.md")
+    dr.add_argument("name", help="the quantity, such as max_permissible_torque")
+    dr.add_argument("--why", required=True, help="the reason, written to log.md")
+    u = sub.add_parser("unrotate", help="rewrite a PDF so its pages have no rotation, looking the same")
+    u.add_argument("document", type=Path)
+    sub.add_parser("derive", help="write the computed quantities (effort limits, jaw force and speed) as formulas")
     c = sub.add_parser("cad", help="model one link in FreeCAD from its kDB page")
     c.add_argument("link", help="the Link page, such as links/link-2.md")
     args = p.parse_args(argv)
+    if args.cmd == "drop":
+        from .pages import drop
+        ok = drop(args.kdb, args.page, args.name, args.why)
+        print(f"dropped {args.page} {args.name}" if ok else f"{args.page} has no quantity {args.name}")
+        return 0 if ok else 1
+    if args.cmd == "unrotate":
+        n = ingest.unrotate(args.document)
+        print(f"{args.document}: {n} page(s) unrotated" if n else f"{args.document}: no rotated pages")
+        return 0
+    if args.cmd == "derive":  # needs no model
+        out, reports = derive.derive(args.kdb)
+        for w in out.written:
+            print(f"DERIVED  {w}")
+        for n in out.notes:
+            print(f"NOTE     {n}")
+        for m in out.missing:
+            print(f"MISSING  {m}")
+        for r in reports:
+            if r.findings:
+                r.print(as_json=False)
+        return 0
     try:
         cfg = config.load(args.config)
         if args.cmd == "ingest":
-            found = ingest.ingest(args.kdb, args.document, cfg, pages=args.pages)
+            found = ingest.ingest(args.kdb, args.document, cfg, pages=args.pages, ask=args.ask, sheet=args.sheet)
             print(f"{len(found.from_text)} quantities from text, {len(found.from_cells)} from cells")
         else:
             tools = freecad.toolset(freecad_command(args.config), cwd=str(args.repo))
@@ -45,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     except NotImplementedError as e:
         print(f"twin {args.cmd}: not written yet: {e}", file=sys.stderr)
         return 2
-    except (guard.PromptTooLong, config.ConfigError) as e:
+    except (guard.PromptTooLong, config.ConfigError, ingest.RotatedPdf) as e:
         print(f"twin {args.cmd}: {e}", file=sys.stderr)
         return 1
     return 0

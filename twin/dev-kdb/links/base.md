@@ -1,7 +1,7 @@
 ---
 type: Link
 title: base
-material: /materials/aluminum-6061.md
+material: /materials/aluminum.md
 quantities: {}
 sources:
 - id: dev

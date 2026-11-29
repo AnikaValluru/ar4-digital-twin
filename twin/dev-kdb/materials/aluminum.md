@@ -1,6 +1,6 @@
 ---
 type: Material
-title: Aluminum 6061
+title: Aluminum
 quantities:
   density:
     value: 2700
