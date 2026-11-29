@@ -1,4 +1,13 @@
-"""cad <link page>: model one link in FreeCAD from the numbers in its kDB page.
+"""cad <link page> and cad assembly: model the links and the assembly in FreeCAD from the kDB.
+
+How this agent works: a free model is unreliable at driving FreeCAD's tools call by call (the README's runs
+lost most calls to that), so the part's geometry is written as code. twinagent.cadscript turns the kDB into a
+FreeCAD script (the box twin/layout.py describes, with a kDB spreadsheet and every size and placement bound
+to its aliases), and the agent's build tool runs it through the FreeCAD MCP server's execute_python. The
+agent runs the tool, reads its result, and answers; the output validator measures the exported mesh against
+the layout box, computed separately from the kDB, and only then copies the files into cad/.
+
+The starter's notes follow.
 
 What the starter does: an agent with the FreeCAD MCP server's tools and a tool that reads kDB
 pages. It must save the FreeCAD document, export a mesh, and state the volume, size and number of
@@ -20,7 +29,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent, ModelRetry, RunContext
 from twin_tools import kdb as K
 
-from . import solid
+from . import cadscript, solid
 
 CONTAINER_REPO = Path("/work")  # where docker/run.sh mounts this repository
 VOLUME_TOLERANCE = 0.01  # relative; a mesh's flat facets cut a little off every curved face
@@ -42,6 +51,34 @@ class Part(BaseModel):
 class Workspace:
     repo: Path  # this repository on the host
     kdb: Path
+    spawned: bool = False  # whether this run has started its FreeCAD instance
+
+
+class Assembled(BaseModel):
+    fcstd: str = Field(description="the assembly document the tool saved, as a path inside the container")
+    placed: list[str] = Field(description="the link stems placed in it")
+
+
+BUILD_INSTRUCTIONS = (
+    "You build AR4 parts in FreeCAD. The geometry is already written as a FreeCAD script from the kDB: you do "
+    "not model anything by hand and you call no other FreeCAD tool. Call build(target) once with the target you "
+    "are given. If it reports a problem, read it, call build again once, and if it still fails, answer with "
+    "what it reported. When it succeeds, answer with the fields of its result."
+)
+
+
+async def run_script(freecad, ws: Workspace, code: str) -> dict:
+    """Run a cadscript script in FreeCAD through the MCP server and return its TWIN_CAD result."""
+    call = freecad.direct_call_tool
+    if not ws.spawned:
+        try:
+            await call("spawn_freecad_instance", {"gui": False})
+        except Exception as e:  # an instance may already be running for this server
+            if "already" not in str(e).lower():
+                raise
+        ws.spawned = True
+    result = await call("execute_python", {"code": code})
+    return cadscript.parse(result)
 
 
 # How to work with the blwfish tools. These rules come from the model-driven runs on 2026-10-24, where every
@@ -93,16 +130,11 @@ async def server_guidance(freecad) -> str:
     return "\n\n".join(parts)
 
 
-def make_agent(model, freecad, settings: dict | None = None) -> Agent[Workspace, Part]:
-    agent = Agent(model, deps_type=Workspace, output_type=Part, instructions=[INSTRUCTIONS, WORKFLOW], retries=RETRIES,
+def make_agent(model, freecad, settings: dict | None = None, target: str = "link") -> Agent:
+    """target "link" builds one link's part; "assembly" builds cad/ar4.FCStd from the parts in cad/."""
+    output = Part if target == "link" else Assembled
+    agent = Agent(model, deps_type=Workspace, output_type=output, instructions=BUILD_INSTRUCTIONS, retries=RETRIES,
                   toolsets=[freecad], model_settings=settings or None)
-    fetched: list[str] = []
-
-    @agent.instructions
-    async def advice_from_the_server(ctx: RunContext[Workspace]) -> str:
-        if not fetched:
-            fetched.append(await server_guidance(freecad))
-        return f"Advice from the FreeCAD server:\n{fetched[0]}" if fetched[0] else ""
 
     @agent.tool
     def read_page(ctx: RunContext[Workspace], page: str) -> dict:
@@ -115,21 +147,54 @@ def make_agent(model, freecad, settings: dict | None = None) -> Agent[Workspace,
         quantities = fm.get("quantities") if isinstance(fm.get("quantities"), dict) else {}
         return {"title": fm.get("title"), "text": body, "quantities": quantities}
 
-    @agent.output_validator
-    def files_hold_the_part(ctx: RunContext[Workspace], part: Part) -> Part:
-        missing = [p for p in (part.fcstd, part.mesh) if not host_path(ctx.deps, p).is_file()]
-        if missing:
-            raise ModelRetry(f"these files do not exist: {', '.join(missing)}. Save and export them, then answer again.")
-        problems = mismatches(solid.measure(host_path(ctx.deps, part.mesh)), part)
-        if problems:
-            raise ModelRetry("The mesh does not match the part you expected: " + "; ".join(problems) + ". Find what "
-                             "went wrong in FreeCAD, fix the part, export it again and answer again.")
-        cad = ctx.deps.repo / "cad"
-        cad.mkdir(exist_ok=True)
-        stem = Path(part.link).stem
-        for src, suffix in ((part.fcstd, ".FCStd"), (part.mesh, ".stl")):
-            shutil.copyfile(host_path(ctx.deps, src), cad / f"{stem}{suffix}")
-        return part
+    @agent.tool
+    async def build(ctx: RunContext[Workspace], target: str) -> dict:
+        """Build a target in FreeCAD from the kDB: a link page such as links/link-2.md, or assembly. Returns what
+        was saved and measured, with the fields of your answer."""
+        try:
+            if target.strip().lower() in ("assembly", "ar4", "cad/ar4.fcstd"):
+                stems = sorted(p.stem for p in (ctx.deps.kdb / "links").glob("*.md"))
+                missing = [s for s in stems if not (ctx.deps.repo / "cad" / f"{s}.FCStd").is_file()]
+                if missing:
+                    return {"problem": f"build these links first: {', '.join(missing)}"}
+                return await run_script(freecad, ctx.deps, cadscript.assembly_script(ctx.deps.kdb, stems))
+            stem = Path(target).stem
+            box = cadscript.box_for(ctx.deps.kdb, stem)
+            out = await run_script(freecad, ctx.deps, cadscript.link_script(ctx.deps.kdb, stem))
+            out.update(link=f"links/{stem}.md", expected_volume_mm3=box.volume, expected_size_mm=list(box.size),
+                       expected_through_holes=0)
+            return out
+        except (K.KdbError, ValueError, KeyError) as e:
+            return {"problem": str(e)}
+
+    if target == "link":
+        @agent.output_validator
+        def files_hold_the_part(ctx: RunContext[Workspace], part: Part) -> Part:
+            missing = [p for p in (part.fcstd, part.mesh) if not host_path(ctx.deps, p).is_file()]
+            if missing:
+                raise ModelRetry(f"these files do not exist: {', '.join(missing)}. Call build, then answer with its result.")
+            stem = Path(part.link).stem
+            box = cadscript.box_for(ctx.deps.kdb, stem)  # what the kDB says, not what the answer claims
+            expected = part.model_copy(update={"expected_volume_mm3": box.volume, "expected_size_mm": list(box.size),
+                                               "expected_through_holes": 0})
+            problems = mismatches(solid.measure(host_path(ctx.deps, part.mesh)), expected)
+            if problems:
+                raise ModelRetry("The mesh does not match the part the kDB describes: " + "; ".join(problems) +
+                                 ". Call build again.")
+            cad = ctx.deps.repo / "cad"
+            cad.mkdir(exist_ok=True)
+            for src, suffix in ((part.fcstd, ".FCStd"), (part.mesh, ".stl")):
+                shutil.copyfile(host_path(ctx.deps, src), cad / f"{stem}{suffix}")
+            return expected
+    else:
+        @agent.output_validator
+        def assembly_saved(ctx: RunContext[Workspace], out: Assembled) -> Assembled:
+            src = host_path(ctx.deps, out.fcstd)
+            if not src.is_file():
+                raise ModelRetry(f"{out.fcstd} does not exist. Call build('assembly'), then answer with its result.")
+            (ctx.deps.repo / "cad").mkdir(exist_ok=True)
+            shutil.copyfile(src, ctx.deps.repo / "cad" / "ar4.FCStd")
+            return out
 
     return agent
 
@@ -152,5 +217,7 @@ def mismatches(m: solid.Measure, part: Part) -> list[str]:
     return out
 
 
-def build_part(agent: Agent[Workspace, Part], repo: Path, kdb: Path, link: str) -> Part:
-    return agent.run_sync(f"Model the link described on {link}.", deps=Workspace(repo, kdb)).output
+def build_part(agent: Agent, repo: Path, kdb: Path, link: str):
+    if link.strip().lower() == "assembly":
+        return agent.run_sync("Build the assembly: call build('assembly').", deps=Workspace(repo, kdb)).output
+    return agent.run_sync(f"Build the link described on {link}: call build({link!r}).", deps=Workspace(repo, kdb)).output

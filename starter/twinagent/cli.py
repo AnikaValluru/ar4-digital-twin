@@ -38,9 +38,19 @@ def main(argv: list[str] | None = None) -> int:
     u = sub.add_parser("unrotate", help="rewrite a PDF so its pages have no rotation, looking the same")
     u.add_argument("document", type=Path)
     sub.add_parser("derive", help="write the computed quantities (effort limits, jaw force and speed) as formulas")
+    cs = sub.add_parser("cad-script", help="print the FreeCAD script for a link page or assembly, to run with freecadcmd")
+    cs.add_argument("target", help="a Link page such as links/link-2.md, or assembly")
     c = sub.add_parser("cad", help="model one link in FreeCAD from its kDB page")
-    c.add_argument("link", help="the Link page, such as links/link-2.md")
+    c.add_argument("link", help="the Link page, such as links/link-2.md, or assembly")
     args = p.parse_args(argv)
+    if args.cmd == "cad-script":
+        from . import cadscript
+        if args.target.strip().lower() == "assembly":
+            stems = sorted(p.stem for p in (args.kdb / "links").glob("*.md"))
+            print(cadscript.assembly_script(args.kdb, stems))
+        else:
+            print(cadscript.link_script(args.kdb, Path(args.target).stem))
+        return 0
     if args.cmd == "drop":
         from .pages import drop
         ok = drop(args.kdb, args.page, args.name, args.why)
@@ -69,7 +79,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{len(found.from_text)} quantities from text, {len(found.from_cells)} from cells")
         else:
             tools = freecad.toolset(freecad_command(args.config), cwd=str(args.repo))
-            agent = cad.make_agent(config.model_from(cfg), tools, config.settings_from(cfg))
+            target = "assembly" if args.link.strip().lower() == "assembly" else "link"
+            agent = cad.make_agent(config.model_from(cfg), tools, config.settings_from(cfg), target=target)
             part = cad.build_part(agent, args.repo.resolve(), args.kdb.resolve(), args.link)
             print(part.model_dump_json(indent=1))
     except NotImplementedError as e:

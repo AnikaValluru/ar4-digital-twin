@@ -101,40 +101,6 @@ def sent_back(messages, words):
             if isinstance(p, (RetryPromptPart, ToolReturnPart)) and words in str(p.content)]
 
 
-def test_the_cad_agent_sends_back_files_it_did_not_write_and_copies_the_ones_it_did(repo):
-    out_dir = repo / ".home" / "out"
-
-    def respond(messages, info: AgentInfo) -> ModelResponse:
-        if sent_back(messages, "do not exist"):  # the "FreeCAD" run writes the files only after being sent back
-            (out_dir / "link-2.FCStd").parent.mkdir(parents=True, exist_ok=True)
-            (out_dir / "link-2.FCStd").write_bytes(b"fcstd")
-            write(out_dir / "link-2.stl", frame(60, 20, 10))
-        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, PART)])
-
-    agent = cad.make_agent(FunctionModel(respond), FunctionToolset([]))
-    out = cad.build_part(agent, repo, repo / "kdb", "links/link-2.md")
-    assert out.link == "links/link-2.md"
-    assert (repo / "cad" / "link-2.FCStd").read_bytes() == b"fcstd" and (repo / "cad" / "link-2.stl").is_file()
-
-
-def test_the_cad_agent_sends_back_a_part_whose_mesh_differs_from_what_it_expected(repo):
-    out_dir = repo / ".home" / "out"
-    (out_dir / "link-2.FCStd").parent.mkdir(parents=True, exist_ok=True)
-    (out_dir / "link-2.FCStd").write_bytes(b"fcstd")
-    write(out_dir / "link-2.stl", box(60, 60, 10))  # the cut was lost: no hole
-    seen = []
-
-    def respond(messages, info: AgentInfo) -> ModelResponse:
-        seen[:] = sent_back(messages, "does not match")
-        if seen:  # fixed in "FreeCAD" after being sent back
-            write(out_dir / "link-2.stl", frame(60, 20, 10))
-        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, PART)])
-
-    cad.build_part(cad.make_agent(FunctionModel(respond), FunctionToolset([])), repo, repo / "kdb", "links/link-2.md")
-    assert "36000.0 mm^3, not 32000.0" in seen[0] and "0 through holes, not 1" in seen[0]
-    assert cad.solid.measure(repo / "cad" / "link-2.stl").through_holes == 1
-
-
 def test_the_cad_agent_reads_quantities_from_the_kdb(repo):
     agent = cad.make_agent(scripted({})[0], FunctionToolset([]))
     tool = agent._function_toolset.tools["read_page"].function
@@ -158,26 +124,6 @@ def test_ingest_writes_pages_and_reports(tmp_path, gears, capsys, monkeypatch):
     assert cli.main(["--config", str(tmp_path / "kdb.toml"), "--kdb", str(kdb), "ingest", str(doc)]) == 0
     assert (kdb / "gearboxes" / "j1.md").is_file()
     assert "gearboxes/j1.md" in capsys.readouterr().out
-
-
-def test_the_cad_agent_carries_the_workflow_and_the_servers_advice():
-    class FakeServer(FunctionToolset):
-        async def direct_call_tool(self, name, args):
-            assert name == "get_usage_guidance"
-            return f"advice for {args.get('topic', args['operation'])}"
-
-    agent = cad.make_agent(scripted({})[0], FakeServer([]))
-    assert anyio.run(cad.server_guidance, FakeServer([])) == "advice for strategy\n\nadvice for document\n\nadvice for measurement"
-    seen = []
-
-    def respond(messages, info: AgentInfo) -> ModelResponse:
-        seen.append(messages[0].instructions)
-        raise RuntimeError("stop")
-
-    agent = cad.make_agent(FunctionModel(respond), FakeServer([]))
-    with pytest.raises(RuntimeError):
-        agent.run_sync("go", deps=cad.Workspace(Path("."), Path("kdb")))
-    assert "spawn_freecad_instance(gui=false) once" in seen[0] and "advice for measurement" in seen[0]
 
 
 def test_the_same_freecad_call_made_too_often_in_a_row_is_refused():

@@ -4,6 +4,10 @@ One entry per ingest, newest first.
 
 ## 2026-11-29
 
+- Ingested `/documents/ar4-manual.pdf` with twinagent ingest (nvidia/nemotron-3-ultra-550b-a55b:free): 7 new quantities on links/base.md, links/link-1.md, links/link-2.md, links/link-3.md, links/link-4.md, links/link-5.md, links/link-6.md.
+
+- Ingested `/documents/gripper-step-measurements.csv` with twinagent ingest (nvidia/nemotron-3-ultra-550b-a55b:free): 12 new quantities on grippers/gripper.md.
+
 - Derived 0 quantities with twinagent derive.
   - J1 effort limit 15.6 N m is set by the motor (vs the gearbox 20 N m)
   - J2 effort limit 25 N m is set by the gearbox (vs the motor 51 N m)

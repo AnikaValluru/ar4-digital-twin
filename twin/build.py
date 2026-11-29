@@ -6,8 +6,9 @@ The arm
     Joint Jn turns link n about z of frame n-1, with its limits, effort limit and velocity limit read
     from joints/j<n>.md. Each body's shape is the link's mesh, cad/<stem>.stl (millimetres, origin at
     the link's DH frame, as twin-sync requires), with the density of the link's Material page. Until a
-    mesh exists, a stand-in capsule runs from the joint's axis to the next one, so the twin can be
-    checked before the CAD is done; the build prints which links use one.
+    mesh exists, the body gets the same box the CAD agent models (twin/layout.py: from frame n-1's origin
+    to frame n's, section_width wide), so the twin trains on the same masses before and after the CAD;
+    the build prints which links use a stand-in.
 
     The arm's shapes give it mass but do not collide (has_shape_collision off): concave link meshes as
     contacts make the passive drop stiff and unstable, and the task only needs the gripper to touch
@@ -15,11 +16,12 @@ The arm
 
 The gripper
     Built the same way on the arm (on link-6, at frame 6, whose z points out of the flange) and alone
-    (on the world), so twin-check's gripper comparison sees one gripper. A base box, then two jaws on
-    prismatic joints JAW1 and JAW2 that open along x. A jaw's coordinate is its opening from closed:
-    0 closed, jaw_stroke open. Every size is read from the Gripper page, measured from the gripper's
-    STEP files; the jaws' contact boxes are what touches the cube, and cad/gripper/jaw1.stl and
-    jaw2.stl, if they exist, are drawn on the jaws without colliding.
+    (on the world), so twin-check's gripper comparison sees one gripper. The base and the carriage are
+    boxes stacked along z, then two jaws on prismatic joints JAW1 and JAW2 slide along the carriage's
+    length (x). A jaw's coordinate is its opening from closed: 0 closed, where the jaws meet at the
+    centre, and jaw_stroke open. Every size is read from the Gripper page, measured from the gripper's
+    STEP files by twin/measure_gripper.py; the jaws' boxes are what touches the cube, and
+    cad/gripper/jaw1.stl and jaw2.stl, if they exist, are drawn on the jaws without colliding.
 
 Every limit, effort limit, velocity limit and density is the float twin_tools.kdb.si returned,
 passed to the builder unchanged, as twin-check's trace requires. Sizes are read with si too, so each
@@ -34,20 +36,23 @@ from pathlib import Path
 import numpy as np
 import warp as wp
 
+import importlib.util
+import sys
+
 import newton
 from twin_tools import dh
 from twin_tools import kdb
 from twin_tools.kdb import si
 
 REPO = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location("ar4_layout", Path(__file__).resolve().with_name("layout.py"))
+layout = importlib.util.module_from_spec(_spec)
+sys.modules.setdefault("ar4_layout", layout)  # dataclasses look their module up while they are built
+_spec.loader.exec_module(layout)
 CAD = REPO / "cad"
 GRIPPER_PAGE = "grippers/gripper.md"
 MM = 1e-3  # FreeCAD exports STL in millimetres
 
-# Stand-in shapes for links without a mesh yet. These sizes are not kDB values, and they go away
-# with the meshes: twin-check traces densities and limits, not shape sizes.
-STAND_IN_RADIUS = 0.03  # m
-BASE_STAND_IN = (0.07, 0.07, 0.05)  # m half extents of the base's stand-in box, below frame 0
 # Solver settings, not part properties, so they are not kDB values. A small armature (kg m^2) keeps the
 # passive drop smooth. Stiff limits act as the hard stops: with Newton's soft defaults a heavy link falling
 # onto its limit overshoots it by more than twin-check's 0.05 rad. Light damping (N m s/rad) stands in for the
@@ -82,29 +87,16 @@ def shape_cfg(density: float, collide: bool) -> newton.ModelBuilder.ShapeConfig:
     return newton.ModelBuilder.ShapeConfig(density=density, has_shape_collision=collide, has_particle_collision=False)
 
 
-def add_link_shape(builder, body: int, stem: str, density: float, segment: np.ndarray | None) -> bool:
-    """The link's mesh, or a stand-in when cad/<stem>.stl does not exist. Returns whether the mesh was used.
-    segment is the previous joint's axis origin in this link's frame, where the stand-in capsule starts."""
+def add_link_shape(builder, body: int, box, density: float) -> bool:
+    """The link's mesh, or its layout box when cad/<stem>.stl does not exist. Returns whether the mesh was used."""
     cfg = shape_cfg(density, collide=False)
-    m = mesh(CAD / f"{stem}.stl")
+    m = mesh(CAD / f"{box.stem}.stl")
     if m is not None:
-        builder.add_shape_mesh(body, mesh=m, scale=(MM, MM, MM), cfg=cfg, label=stem)
+        builder.add_shape_mesh(body, mesh=m, scale=(MM, MM, MM), cfg=cfg, label=box.stem)
         return True
-    if segment is None:  # the base: a box under frame 0
-        hx, hy, hz = BASE_STAND_IN
-        builder.add_shape_box(body, xform=wp.transform((0.0, 0.0, -hz), wp.quat_identity()), hx=hx, hy=hy, hz=hz,
-                              cfg=cfg, label=stem)
-        return False
-    length = float(np.linalg.norm(segment))
-    if length < 1e-6:  # a link with no length (a = d = 0): a sphere at its joint
-        builder.add_shape_sphere(body, radius=STAND_IN_RADIUS, cfg=cfg, label=stem)
-        return False
-    # a capsule from the segment's start to this frame's origin; Newton's capsule runs along its local z
-    direction = -segment / length
-    rot = wp.quat_between_vectors(wp.vec3(0.0, 0.0, 1.0), wp.vec3(*[float(x) for x in direction]))
-    centre = tuple(float(x) for x in segment / 2)
-    builder.add_shape_capsule(body, xform=wp.transform(centre, rot), radius=STAND_IN_RADIUS,
-                              half_height=length / 2, cfg=cfg, label=stem)
+    hx, hy, hz = (v * MM / 2 for v in box.size)
+    builder.add_shape_box(body, xform=wp.transform(tuple(v * MM for v in box.centre), wp.quat_identity()),
+                          hx=hx, hy=hy, hz=hz, cfg=cfg, label=box.stem)
     return False
 
 
@@ -116,8 +108,9 @@ def add_gripper(builder: newton.ModelBuilder, parent: int, xform: wp.transform) 
     stroke, force, speed = si(page, "jaw_stroke"), si(page, "jaw_force"), si(page, "jaw_speed")
     density = si(material_of(page), "density")
     base_len, base_wid, base_hgt = si(page, "base_length"), si(page, "base_width"), si(page, "base_height")
+    car_len, car_wid, car_hgt = si(page, "carriage_length"), si(page, "carriage_width"), si(page, "carriage_height")
     jaw_thk, jaw_wid, jaw_len = si(page, "jaw_thickness"), si(page, "jaw_width"), si(page, "jaw_length")
-    gap = si(page, "jaw_closed_gap")
+    top = base_hgt + car_hgt  # the carriage's top face, where the jaws start
 
     world = builder.body_q[parent] if parent >= 0 else wp.transform_identity()
     base_x = wp.transform_multiply(world, xform)
@@ -126,10 +119,12 @@ def add_gripper(builder: newton.ModelBuilder, parent: int, xform: wp.transform) 
     base = builder.add_link(xform=base_x, label="gripper_base")
     builder.add_shape_box(base, xform=at(0.0, base_hgt / 2), hx=base_len / 2, hy=base_wid / 2, hz=base_hgt / 2,
                           cfg=shape_cfg(density, collide=True), label="gripper_base")
+    builder.add_shape_box(base, xform=at(0.0, base_hgt + car_hgt / 2), hx=car_len / 2, hy=car_wid / 2, hz=car_hgt / 2,
+                          cfg=shape_cfg(density, collide=True), label="gripper_carriage")
     builder.add_joint_fixed(parent, base, parent_xform=xform, label="gripper_mount")
 
     for n, side in ((1, 1.0), (2, -1.0)):
-        rest = at(side * (gap / 2 + jaw_thk / 2), base_hgt + jaw_len / 2)  # the jaw's centre when closed
+        rest = at(side * jaw_thk / 2, top + jaw_len / 2)  # the jaw's centre when closed: the jaws meet at x = 0
         jaw = builder.add_link(xform=wp.transform_multiply(base_x, rest), label=f"jaw{n}")
         builder.add_shape_box(jaw, hx=jaw_thk / 2, hy=jaw_wid / 2, hz=jaw_len / 2,
                               cfg=shape_cfg(density, collide=True), label=f"jaw{n}_pad")
@@ -140,7 +135,7 @@ def add_gripper(builder: newton.ModelBuilder, parent: int, xform: wp.transform) 
         builder.add_joint_prismatic(base, jaw, parent_xform=rest, axis=(side, 0.0, 0.0), label=f"JAW{n}",
                                     limit_lower=0.0, limit_upper=stroke, effort_limit=force, velocity_limit=speed,
                                     armature=ARMATURE)
-    return wp.transform_multiply(base_x, at(0.0, base_hgt + jaw_len / 2))
+    return wp.transform_multiply(base_x, at(0.0, top + jaw_len / 2))
 
 
 def build_arm(builder: newton.ModelBuilder) -> int:
@@ -151,7 +146,8 @@ def build_arm(builder: newton.ModelBuilder) -> int:
     stand_ins = []
 
     base = builder.add_link(xform=pose(frames[0]), label="base")
-    if not add_link_shape(builder, base, "base", si(material_of("links/base.md"), "density"), None):
+    box = layout.base_box(rows[0].d / MM, si("links/base.md", "section_width") / MM)
+    if not add_link_shape(builder, base, box, si(material_of("links/base.md"), "density")):
         stand_ins.append("base")
     builder.add_joint_fixed(-1, base, label="base_mount")
 
@@ -159,8 +155,9 @@ def build_arm(builder: newton.ModelBuilder) -> int:
     for n in range(1, 7):
         stem, page = f"link-{n}", pages[n - 1]
         link = builder.add_link(xform=pose(frames[n]), label=stem)
-        start = (np.linalg.inv(frames[n]) @ frames[n - 1])[:3, 3]  # joint n's axis origin, in frame n
-        if not add_link_shape(builder, link, stem, si(material_of(f"links/{stem}.md"), "density"), start):
+        r = rows[n - 1]
+        box = layout.link_box(n, r.a / MM, r.d / MM, r.alpha, si(f"links/{stem}.md", "section_width") / MM)
+        if not add_link_shape(builder, link, box, si(material_of(f"links/{stem}.md"), "density")):
             stand_ins.append(stem)
         builder.add_joint_revolute(
             parent, link, axis=(0.0, 0.0, 1.0),

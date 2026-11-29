@@ -2,7 +2,11 @@
 type: Link
 title: link-1
 material: /materials/aluminum.md
-quantities: {}
+quantities:
+  section_width:
+    value: 40.0
+    unit: mm
+    source: dev
 sources:
 - id: dev
   resource: /documents/dev.txt
