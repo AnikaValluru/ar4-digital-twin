@@ -58,6 +58,7 @@ HOME = (0.30, 0.0, 0.20)     # m, pick's grasp-frame start
 PICK_NOISE = 0.1             # rad
 PLACE_NOISE = 0.02           # rad, spread around the IK pose; the cube follows the grasp frame
 PLACE_FLOOR = T.CUBE_EDGE / 2 + 0.022  # m: the grasp frame's lowest start, cube bottom 22 mm up
+PICK_END_FRAC = 0.5          # share of place resets that start from where the pick skill handed over
 PLACE_TOP = 0.20
 LOST = 1.0                   # m from the base
 ARM = [f"J{n}" for n in range(1, 7)]
@@ -122,7 +123,8 @@ class PickPlaceEnv:
     episode_length_buf, device, cfg) over world_count worlds running skill ("pick" or "place")."""
 
     def __init__(self, skill: str = "pick", num_envs: int = 4096, device: str | None = None, seed: int = 0,
-                 build: Path = REPO / "twin" / "build.py", kdb: Path = REPO / "kdb", auto_reset: bool = True):
+                 build: Path = REPO / "twin" / "build.py", kdb: Path = REPO / "kdb", auto_reset: bool = True,
+                 pick_skill: Path | None = None):
         self.skill = skill
         self.num_envs = num_envs
         self.num_actions = S.ACT_DIM
@@ -137,6 +139,10 @@ class PickPlaceEnv:
         self._index()
         self._buffers()
         self.reset_all()
+        self.end_q = None
+        if skill == "place" and pick_skill is not None:
+            self._pick_end_bank(Path(pick_skill))
+            self.reset_all()
 
     # ---------------------------------------------------------------- model
 
@@ -318,6 +324,19 @@ class PickPlaceEnv:
         self.prev_cube[idx] = cube[:, :3]
         self.finished[idx] = False
         self.outcome[idx] = 0
+        if self.__dict__.get("end_q") is not None and place.any():
+            sel = place & (torch.rand(n, generator=self.gen).to(self.device) < PICK_END_FRAC)
+            if sel.any():
+                e = idx[sel]
+                j = torch.randint(self.end_q.shape[0], (e.numel(),), generator=self.gen).to(self.device)
+                arm = torch.tensor(self.q_arm, device=self.device)
+                q[e] = self.end_q[j]
+                qd[e] = self.end_qd[j]
+                self.target[e] = self.end_target[j]
+                self.arm_target[e] = self.end_q[j][:, arm]
+                self.jaw_goal[e] = self.end_goal[j]
+                self.settle[e] = SETTLE_PIN + SETTLE_HOLD  # no settling: as at a handover, the cube is already held
+                self.prev_cube[e] = self.end_q[j][:, self.q_cube:self.q_cube + 3]
         self.states[1].joint_q.assign(self.states[0].joint_q)
         self.states[1].joint_qd.assign(self.states[0].joint_qd)
         art = torch.zeros(self.model.articulation_count, dtype=torch.bool, device=self.device)
@@ -367,6 +386,37 @@ class PickPlaceEnv:
         cube[:, 2] = torch.clamp(cube[:, 2], min=T.TABLE_Z + T.CUBE_EDGE / 2 + P.HELD_CLEARANCE)
         cube[:, 3:] = yaw_quat(torch.atan2(G[:, 1, 0], G[:, 0, 0]))
         return self.bank_xyyaw[j], self.bank_box[j], q_out, cube
+
+    def _pick_end_bank(self, path: Path, rounds: int = 2):
+        """Run the pick skill at path in every world and keep each world's state at the moment pick succeeds,
+        which is where the grader hands over to place: joint positions and velocities, drive targets and jaw goal."""
+        from twin_tools.skill import load_skill
+
+        act = load_skill(path, device=self.device)
+        auto = self.auto_reset
+        self.auto_reset = False
+        qs, qds, targets, goals = [], [], [], []
+        for _ in range(rounds):
+            self.phase[:] = PICK
+            self.reset_all()
+            obs = self.get_observations()["policy"]
+            for _ in range(int(round(EPISODE_S / CONTROL_DT)) + 1):
+                obs, _, done, _ = self.step(act(obs))
+                obs = obs["policy"]
+                got = done & (self.outcome == 1)
+                if got.any():
+                    q, qd, _ = self._view(self.states[0])
+                    qs.append(q[got].clone()); qds.append(qd[got].clone())
+                    targets.append(self.target[got].clone()); goals.append(self.jaw_goal[got].clone())
+                if self.finished.all():
+                    break
+        self.auto_reset = auto
+        self.phase[:] = PLACE
+        if not qs:
+            raise RuntimeError(f"{path} never succeeded at pick: no handover states for place")
+        self.end_q, self.end_qd = torch.cat(qs), torch.cat(qds)
+        self.end_target, self.end_goal = torch.cat(targets), torch.cat(goals)
+        print(f"place: {self.end_q.shape[0]} handover states from {path}")
 
     def handover(self, mask: torch.Tensor):
         """Hand worlds from pick to place without a reset, as the grader does: the arm targets restart at the joint

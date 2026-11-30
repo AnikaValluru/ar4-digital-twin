@@ -58,6 +58,8 @@ def main(argv=None):
     ap.add_argument("--resume", action="store_true", help="carry on from the newest checkpoint in --log")
     ap.add_argument("--kdb", type=Path, default=REPO / "kdb")
     ap.add_argument("--device", default=None)
+    ap.add_argument("--pick-skill", type=Path, default=None,
+                    help="place only: start half its resets from where this pick skill hands over")
     args = ap.parse_args(argv)
     if args.seed == PRACTICE_SEED:
         raise SystemExit(f"seed {PRACTICE_SEED} is PRACTICE_SEED, which the evaluation uses; pick another")
@@ -65,7 +67,8 @@ def main(argv=None):
     from rsl_rl.runners import OnPolicyRunner
 
     torch.manual_seed(args.seed)
-    env = PickPlaceEnv(args.skill, num_envs=args.worlds, device=args.device, seed=args.seed, kdb=args.kdb)
+    env = PickPlaceEnv(args.skill, num_envs=args.worlds, device=args.device, seed=args.seed, kdb=args.kdb,
+                       pick_skill=args.pick_skill)
     args.log.mkdir(parents=True, exist_ok=True)
     runner = OnPolicyRunner(env, config(args.iterations, args.seed), log_dir=str(args.log), device=env.device)
     if args.resume and (ckpt := newest(args.log)) is not None:
