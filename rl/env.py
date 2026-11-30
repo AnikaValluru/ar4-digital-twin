@@ -296,8 +296,8 @@ class PickPlaceEnv:
         cube[:, 3:] = yaw_quat(cube_xyyaw[:, 2])
         if place.any():
             pi = torch.nonzero(place).squeeze(-1)
-            pq, pcube = self._place_starts(cube_xyyaw[pi])
-            arm_q[pi], cube[pi] = pq, pcube
+            pxyyaw, pbox, pq, pcube = self._place_starts(pi.numel())
+            cube_xyyaw[pi], box_xy[pi], arm_q[pi], cube[pi] = pxyyaw, pbox, pq, pcube
         q[idx] = 0.0
         qd[idx] = 0.0
         q[idx[:, None], torch.tensor(self.q_arm, device=self.device)] = arm_q
@@ -324,40 +324,49 @@ class PickPlaceEnv:
         art.view(self.num_envs, self.art_per_world)[idx] = True
         newton.eval_fk(self.model, self.states[0].joint_q, self.states[0].joint_qd, self.states[0], mask=wp.from_torch(art))
 
-    def _place_starts(self, cube_xyyaw: torch.Tensor, tries: int = 6):
-        """Arm poses holding the cube: the grasp frame pointing down at the cube's centre, from PLACE_FLOOR to
-        PLACE_TOP, its jaws facing the pair of cube faces nearest the arm's radial direction. Returns arm joint
-        positions and the cube's pose, which follows the grasp frame after a little joint noise."""
-        n = cube_xyyaw.shape[0]
+    def _place_bank(self, size: int):
+        """Solve size place starts once: cube and box placements, and arm poses holding the cube with the grasp frame
+        pointing down at the cube's centre, from PLACE_FLOOR to PLACE_TOP, its jaws facing the pair of cube faces
+        nearest the arm's radial direction. Placements the arm cannot reach are dropped. Solving IK at every reset
+        made a training iteration take minutes, so resets draw from this bank instead."""
         dev = self.device
-        q_out = torch.zeros(n, 6, device=dev)
-        todo = torch.ones(n, dtype=torch.bool, device=dev)
-        xyyaw = cube_xyyaw.clone()
-        for attempt in range(tries):
-            k = torch.nonzero(todo).squeeze(-1)
-            if k.numel() == 0:
-                break
-            if attempt:  # draw the ones that failed again
-                fresh, _ = T.sample_placements(self.rng, k.numel())
-                xyyaw[k] = torch.tensor(fresh, dtype=torch.float32, device=dev)
-            h = PLACE_FLOOR + (PLACE_TOP - PLACE_FLOOR) * torch.rand(k.numel(), generator=self.gen).to(dev)
-            radial = torch.atan2(xyyaw[k, 1], xyyaw[k, 0])
-            rel = torch.remainder(xyyaw[k, 2] - radial + math.pi / 4, math.pi / 2) - math.pi / 4
-            pos = torch.stack([xyyaw[k, 0], xyyaw[k, 1], h], -1)
-            target = kin.pointing_down(pos, radial + rel)
-            q, perr, rerr = self.arm.ik(target, self.home_q.expand(k.numel(), 6), iterations=60)
+        xyyaw, box, q = [], [], []
+        have, tries = 0, 0
+        while have < size and tries < 6:
+            tries += 1
+            c, b = T.sample_placements(self.rng, size)
+            c = torch.tensor(c, dtype=torch.float32, device=dev)
+            b = torch.tensor(b, dtype=torch.float32, device=dev)
+            h = PLACE_FLOOR + (PLACE_TOP - PLACE_FLOOR) * torch.rand(size, generator=self.gen).to(dev)
+            radial = torch.atan2(c[:, 1], c[:, 0])
+            rel = torch.remainder(c[:, 2] - radial + math.pi / 4, math.pi / 2) - math.pi / 4
+            target = kin.pointing_down(torch.stack([c[:, 0], c[:, 1], h], -1), radial + rel)
+            qs, perr, rerr = self.arm.ik(target, self.home_q.expand(size, 6), iterations=60)
             ok = (perr < 2.5e-3) & (rerr < 0.02)
-            q_out[k] = q
-            todo[k[ok]] = False
-        self.place_unreached = int(todo.sum())
-        q_out = q_out + PLACE_NOISE * (2 * torch.rand(n, 6, generator=self.gen) - 1).to(dev)
+            xyyaw.append(c[ok]); box.append(b[ok]); q.append(qs[ok])
+            have += int(ok.sum())
+        if have == 0:
+            raise RuntimeError("no reachable place start: check the twin's DH rows and joint limits")
+        self.bank_xyyaw = torch.cat(xyyaw)[:size]
+        self.bank_box = torch.cat(box)[:size]
+        self.bank_q = torch.cat(q)[:size]
+        self.place_unreached = 0
+
+    def _place_starts(self, n: int):
+        """n place starts drawn from the bank, after a little joint noise; the cube follows the grasp frame.
+        Returns the cube placements, box centres, arm joint positions and cube poses."""
+        dev = self.device
+        if not hasattr(self, "bank_q"):
+            self._place_bank(min(16384, max(1024, 4 * self.num_envs)))
+        j = torch.randint(self.bank_q.shape[0], (n,), generator=self.gen).to(dev)
+        q_out = self.bank_q[j] + PLACE_NOISE * (2 * torch.rand(n, 6, generator=self.gen) - 1).to(dev)
         q_out = torch.max(torch.min(q_out, self.upper), self.lower)
         G = self.arm.fk(q_out)
         cube = torch.zeros(n, 7, device=dev)
         cube[:, :3] = G[:, :3, 3]
         cube[:, 2] = torch.clamp(cube[:, 2], min=T.TABLE_Z + T.CUBE_EDGE / 2 + P.HELD_CLEARANCE)
         cube[:, 3:] = yaw_quat(torch.atan2(G[:, 1, 0], G[:, 0, 0]))
-        return q_out, cube
+        return self.bank_xyyaw[j], self.bank_box[j], q_out, cube
 
     def handover(self, mask: torch.Tensor):
         """Hand worlds from pick to place without a reset, as the grader does: the arm targets restart at the joint
