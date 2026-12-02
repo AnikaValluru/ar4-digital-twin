@@ -48,3 +48,7 @@ Every page of the kDB, by kind of part.
 - [J4 motor](motors/j4.md)
 - [J5 motor](motors/j5.md)
 - [J6 motor](motors/j6.md)
+
+## Evaluations
+
+- [Evaluation practice-30000: pick then place, seed 30000](evaluations/practice-30000.md)

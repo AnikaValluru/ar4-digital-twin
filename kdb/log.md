@@ -2,6 +2,10 @@
 
 One entry per ingest, newest first.
 
+## 2026-12-02
+
+- judge: wrote [Evaluation practice-30000: pick then place, seed 30000](evaluations/practice-30000.md): success rate 0.906 over 512 episodes.
+
 ## 2026-11-29
 
 - Ingested `/documents/ar4-manual.pdf` with twinagent ingest (nvidia/nemotron-3-ultra-550b-a55b:free): 7 new quantities on links/base.md, links/link-1.md, links/link-2.md, links/link-3.md, links/link-4.md, links/link-5.md, links/link-6.md.
