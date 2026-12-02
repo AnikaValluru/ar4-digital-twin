@@ -1,4 +1,4 @@
-"""cad <link page> and cad assembly: model the links and the assembly in FreeCAD from the kDB.
+"""cad <link page>, cad gripper and cad assembly: model the links, the gripper and the assembly in FreeCAD from the kDB.
 
 How this agent works: a free model is unreliable at driving FreeCAD's tools call by call (the README's runs
 lost most calls to that), so the part's geometry is written as code. twinagent.cadscript turns the kDB into a
@@ -56,7 +56,7 @@ class Workspace:
 
 class Assembled(BaseModel):
     fcstd: str = Field(description="the assembly document the tool saved, as a path inside the container")
-    placed: list[str] = Field(description="the link stems placed in it")
+    placed: list[str] = Field(description="the parts placed in it: link stems and the gripper, or the gripper's boxes")
 
 
 BUILD_INSTRUCTIONS = (
@@ -131,7 +131,8 @@ async def server_guidance(freecad) -> str:
 
 
 def make_agent(model, freecad, settings: dict | None = None, target: str = "link") -> Agent:
-    """target "link" builds one link's part; "assembly" builds cad/ar4.FCStd from the parts in cad/."""
+    """target "link" builds one link's part; "gripper" builds cad/gripper/gripper.FCStd; "assembly" builds
+    cad/ar4.FCStd from the parts in cad/ and the gripper."""
     output = Part if target == "link" else Assembled
     agent = Agent(model, deps_type=Workspace, output_type=output, instructions=BUILD_INSTRUCTIONS, retries=RETRIES,
                   toolsets=[freecad], model_settings=settings or None)
@@ -149,12 +150,16 @@ def make_agent(model, freecad, settings: dict | None = None, target: str = "link
 
     @agent.tool
     async def build(ctx: RunContext[Workspace], target: str) -> dict:
-        """Build a target in FreeCAD from the kDB: a link page such as links/link-2.md, or assembly. Returns what
-        was saved and measured, with the fields of your answer."""
+        """Build a target in FreeCAD from the kDB: a link page such as links/link-2.md, gripper, or assembly.
+        Returns what was saved and measured, with the fields of your answer."""
         try:
+            if target.strip().lower() in ("gripper", "grippers/gripper.md", "cad/gripper/gripper.fcstd"):
+                return await run_script(freecad, ctx.deps, cadscript.gripper_script(ctx.deps.kdb))
             if target.strip().lower() in ("assembly", "ar4", "cad/ar4.fcstd"):
                 stems = sorted(p.stem for p in (ctx.deps.kdb / "links").glob("*.md"))
                 missing = [s for s in stems if not (ctx.deps.repo / "cad" / f"{s}.FCStd").is_file()]
+                if not (ctx.deps.repo / "cad" / "gripper" / "gripper.FCStd").is_file():
+                    missing.append("gripper")
                 if missing:
                     return {"problem": f"build these links first: {', '.join(missing)}"}
                 return await run_script(freecad, ctx.deps, cadscript.assembly_script(ctx.deps.kdb, stems))
@@ -186,6 +191,23 @@ def make_agent(model, freecad, settings: dict | None = None, target: str = "link
             for src, suffix in ((part.fcstd, ".FCStd"), (part.mesh, ".stl")):
                 shutil.copyfile(host_path(ctx.deps, src), cad / f"{stem}{suffix}")
             return expected
+    elif target == "gripper":
+        @agent.output_validator
+        def gripper_saved(ctx: RunContext[Workspace], out: Assembled) -> Assembled:
+            src = host_path(ctx.deps, out.fcstd)
+            if not src.is_file():
+                raise ModelRetry(f"{out.fcstd} does not exist. Call build('gripper'), then answer with its result.")
+            boxes = gripper_boxes(ctx.deps.kdb)
+            measured = solid.measure(src.with_suffix(".stl")) if src.with_suffix(".stl").is_file() else None
+            if measured is not None and abs(measured.volume - sum(boxes.values())) > VOLUME_TOLERANCE * sum(boxes.values()):
+                raise ModelRetry(f"the gripper mesh holds {measured.volume:.0f} mm^3, but its four boxes in the kDB "
+                                 f"hold {sum(boxes.values()):.0f}. Call build('gripper') again.")
+            dest = ctx.deps.repo / "cad" / "gripper"
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dest / "gripper.FCStd")
+            if src.with_suffix(".stl").is_file():
+                shutil.copyfile(src.with_suffix(".stl"), dest / "gripper.stl")
+            return out
     else:
         @agent.output_validator
         def assembly_saved(ctx: RunContext[Workspace], out: Assembled) -> Assembled:
@@ -217,7 +239,17 @@ def mismatches(m: solid.Measure, part: Part) -> list[str]:
     return out
 
 
+def gripper_boxes(kdb: Path) -> dict[str, float]:
+    """Each gripper box's volume in mm^3, from the kDB: the base, the carriage and the two jaws."""
+    v = {alias: value for alias, _, value in cadscript.gripper_rows(kdb)}
+    jaw = v["jaw_thickness"] * v["jaw_width"] * v["jaw_length"]
+    return {"base": v["base_length"] * v["base_width"] * v["base_height"],
+            "carriage": v["carriage_length"] * v["carriage_width"] * v["carriage_height"], "jaw1": jaw, "jaw2": jaw}
+
+
 def build_part(agent: Agent, repo: Path, kdb: Path, link: str):
+    if link.strip().lower() == "gripper":
+        return agent.run_sync("Build the gripper: call build('gripper').", deps=Workspace(repo, kdb)).output
     if link.strip().lower() == "assembly":
         return agent.run_sync("Build the assembly: call build('assembly').", deps=Workspace(repo, kdb)).output
     return agent.run_sync(f"Build the link described on {link}: call build({link!r}).", deps=Workspace(repo, kdb)).output

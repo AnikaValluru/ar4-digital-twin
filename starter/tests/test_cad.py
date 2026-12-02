@@ -121,3 +121,29 @@ def test_a_part_that_does_not_match_the_kdb_never_reaches_cad(tmp_path):
     with pytest.raises(Exception):
         run(tmp_path, wrong=True)
     assert not (tmp_path / "repo" / "cad" / "link-2.stl").exists()
+
+
+def test_the_gripper_script_binds_every_box_to_the_kdb_sheet():
+    code = cadscript.gripper_script(DEV)
+    compile(code, "gripper", "exec")
+    rows = cadscript.gripper_rows(DEV)
+    aliases = {alias: value for alias, _, value in rows}
+    assert aliases["jaw_length"] == pytest.approx(34.3) and len(rows) == 9
+    for alias, ref, _ in rows:
+        assert ref == f"/grippers/gripper.md#{alias}"
+    boxes = {}
+    for name, exprs in cadscript.GRIPPER_BOXES.items():
+        length, width, height, x, y, z = (evaluate(e, aliases) for e in exprs)
+        boxes[name] = (x, x + length, y, y + width, z, z + height)
+    assert boxes["jaw1"][0] == pytest.approx(0.0) and boxes["jaw2"][1] == pytest.approx(0.0)  # closed: they meet at x = 0
+    assert boxes["carriage"][4] == pytest.approx(boxes["base"][5])  # stacked
+    assert boxes["jaw1"][4] == pytest.approx(boxes["carriage"][5])
+    volumes = cad.gripper_boxes(DEV)
+    assert volumes["base"] == pytest.approx(60.0 * 37.8 * 26.4)
+
+
+def test_the_assembly_places_the_gripper_at_the_flange():
+    code = cadscript.assembly_script(DEV, STEMS)
+    assert "/work/cad/gripper/gripper.FCStd" in code
+    flange = eval(re.search(r'placed\["gripper"\] = (\[.*?\])', code).group(1))
+    assert len(flange) == 16 and flange[15] == 1.0
